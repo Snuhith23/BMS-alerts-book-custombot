@@ -1,0 +1,24 @@
+# Personal configs & secrets (NEVER commit)
+preferences.json
+requirements.json
+test.requirements.json
+bms.config.json
+district.config.json
+watch-district-boolean.ps1
+.env
+*.local.json
+
+# Runtime state, browser profiles, cookies & logs
+.state/
+logs/
+*.pid
+*.log
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.DS_Store
+Thumbs.db

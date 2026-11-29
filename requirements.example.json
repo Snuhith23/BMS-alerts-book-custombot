@@ -1,0 +1,79 @@
+{
+  "version": "1.0",
+  "movie": {
+    "name": "Movie Name",
+    "namePattern": "Movie"
+  },
+  "booking": {
+    "seatCount": 4,
+    "autoBookOnMatch": true,
+    "maxAutoBookings": 5,
+    "autoBookTiers": [1, 2, 3],
+    "onlyAvailableForAutoBook": true,
+    "holdWindowMinutes": 10
+  },
+  "watcher": {
+    "pollIntervalSeconds": 240,
+    "adaptivePolling": {
+      "enabled": true,
+      "peakStartHour": 7,
+      "peakEndHour": 23,
+      "peakIntervalSeconds": 120,
+      "offPeakIntervalSeconds": 300
+    },
+    "maxDates": 7,
+    "seatMonitor": {
+      "enabled": true,
+      "tiers": [1, 2, 3],
+      "everyNPolls": 3,
+      "upgradeToMainCenter": true
+    },
+    "openPageOnMatch": false,
+    "stopAfterFirstAlert": false,
+    "stateFile": "./.state/bms-state.json",
+    "logFile": "./logs/bms.log"
+  },
+  "datePriority": {
+    "20261217": 1,
+    "20261218": 2,
+    "20261219": 2
+  },
+  "watches": [
+    {
+      "id": "theatre-1-movie",
+      "enabled": true,
+      "label": "Movie @ Theatre Name",
+      "theatreUrl": "https://in.bookmyshow.com/cinemas/HYD/theatre-slug/buytickets/CODE1/20261217",
+      "theatre": {
+        "code": "CODE1",
+        "slug": "theatre-slug",
+        "name": "Theatre Name",
+        "city": "HYD"
+      },
+      "dates": [
+        "20261217",
+        "20261218",
+        "20261219"
+      ],
+      "screenPriorities": [
+        {
+          "rank": 1,
+          "tag": "Top Screen",
+          "profile": "theatre1-top-screen",
+          "screenPattern": "\\bSCREEN\\s*1\\b",
+          "formatPattern": "IMAX|PCX|Dolby",
+          "filterMode": "any"
+        },
+        {
+          "rank": 4,
+          "tag": "Other Screen"
+        }
+      ],
+      "onlyAvailable": false,
+      "alertOn": {
+        "newDate": true,
+        "newShowtime": true
+      }
+    }
+  ]
+}

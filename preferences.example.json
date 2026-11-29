@@ -1,0 +1,100 @@
+{
+  "version": "1.0",
+  "contact": {
+    "email": "your-email@example.com",
+    "phone": "9999999999"
+  },
+  "browser": {
+    "useChromeProfile": true,
+    "chromeChannel": "chrome",
+    "chromeUserDataDir": "",
+    "chromeProfileDirectory": "booking",
+    "chromeProfileNames": [
+      "booking",
+      "booking-1",
+      "booking-2",
+      "booking-3",
+      "booking-4"
+    ],
+    "fallbackUserDataDir": "./.state/chrome-profiles",
+    "captureAndSendQr": false,
+    "keepOrderTabOpenUntilClosed": true,
+    "keepOrderTabOpenSeconds": 600
+  },
+  "notifications": {
+    "ntfy": {
+      "enabled": true,
+      "server": "https://ntfy.sh",
+      "topic": "bms-alerts-change-me",
+      "token": ""
+    },
+    "discord": {
+      "enabled": false,
+      "webhookUrl": "",
+      "mentionEveryone": true,
+      "mentionOnTiers": [1, 2]
+    }
+  },
+  "showTimingPriority": [
+    {
+      "rank": 1,
+      "label": "Evening Prime",
+      "start": "18:00",
+      "end": "21:30"
+    },
+    {
+      "rank": 2,
+      "label": "Afternoon",
+      "start": "12:00",
+      "end": "17:59"
+    },
+    {
+      "rank": 3,
+      "label": "Morning",
+      "start": "08:00",
+      "end": "11:59"
+    },
+    {
+      "rank": 4,
+      "label": "Late Night",
+      "start": "21:31",
+      "end": "23:59"
+    }
+  ],
+  "seatSelectionStrategy": {
+    "order": [
+      "main_center",
+      "preferred_rows_in_range",
+      "alternative_range",
+      "notify_only"
+    ],
+    "includeAlternativesInNotify": true,
+    "requireConsecutive": true,
+    "allowSplitIfUnavailable": false,
+    "preferredZone": "GOLD"
+  },
+  "screenProfiles": {
+    "theatre1-top-screen": {
+      "label": "Top Screen (e.g. IMAX / PCX / Dolby)",
+      "theatreCode": "CODE1",
+      "screenPattern": "\\bSCREEN\\s*1\\b|IMAX|PCX|Dolby",
+      "zone": "GOLD",
+      "rows": ["I", "H", "J", "G", "K"],
+      "seatRange": {
+        "min": 15,
+        "max": 25
+      },
+      "mainCenter": {
+        "row": "I",
+        "seats": [19, 20, 21]
+      },
+      "alternativeRange": {
+        "rows": ["I", "H", "J", "G", "K", "F", "L", "M"],
+        "seatRange": {
+          "min": 10,
+          "max": 30
+        }
+      }
+    }
+  }
+}
