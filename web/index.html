@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#0b1120">
+  <title>BMS Seat Bot</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<div id="authScreen" class="auth-wrap hidden">
+  <div class="card">
+    <h2 id="authTitle">Unlock BMS Bot</h2>
+    <p id="authSub" class="muted">Enter your PIN to access controls and configs.</p>
+    <label for="pinInput">PIN (4+ digits)</label>
+    <input id="pinInput" type="password" inputmode="numeric" placeholder="••••" autocomplete="current-password">
+    <div class="btn-row" style="grid-template-columns: 1fr;">
+      <button class="btn-primary" onclick="submitPin()">Continue</button>
+    </div>
+    <p id="authErr" class="muted" style="color:#f87171;margin-top:8px;"></p>
+  </div>
+</div>
+
+<div id="appShell" class="hidden">
+  <header class="topbar">
+    <div class="brand">
+      <img src="/icon.svg" alt="BMS">
+      <span>BMS Seat Bot</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;">
+      <span id="statusBadge" class="pill pill-stop">STOPPED</span>
+      <button class="btn-sm" onclick="logout()">Lock</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: STATUS -->
+    <section id="tab-status" class="tab-panel">
+      <div class="card">
+        <h2>Watcher Control <span id="lastPollLbl" class="muted"></span></h2>
+        <div class="btn-row">
+          <button class="btn-green" onclick="apiAction('/api/watcher/start', {})">Start Auto-Book</button>
+          <button class="btn-red" onclick="apiAction('/api/watcher/stop', {})">Stop Watcher</button>
+        </div>
+        <div class="btn-row three">
+          <button onclick="apiAction('/api/watcher/start', {noBook:true})">Alert Only</button>
+          <button onclick="runDryPoll()">Dry Poll</button>
+          <button class="btn-amber" onclick="apiAction('/api/watcher/reset-bookings', {})">Reset Holds</button>
+        </div>
+        <div class="btn-row" style="grid-template-columns:1fr;">
+          <button onclick="testAlerts()">Send Test Alert (Discord + ntfy)</button>
+        </div>
+        <pre id="dryPollOut" class="log-box hidden" style="margin-top:10px;max-height:180px;"></pre>
+      </div>
+
+      <div class="card">
+        <h2>Held / Booked Sessions</h2>
+        <div id="holdsList"><p class="muted">No booking attempts yet.</p></div>
+      </div>
+
+      <div class="card">
+        <h2>Tracked Shows Found</h2>
+        <div id="showsList"><p class="muted">Loading...</p></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MOVIES & REQUIREMENTS -->
+    <section id="tab-movies" class="tab-panel hidden">
+      <div class="card">
+        <h2>Movie &amp; Auto-Booking Rules</h2>
+        <div class="grid">
+          <div><label>Movie Name</label><input id="reqMovieName"></div>
+          <div><label>Search Keyword</label><input id="reqMoviePattern"></div>
+          <div><label>Seats to Book (1-6)</label><input id="reqSeatCount" type="number" min="1" max="6"></div>
+          <div><label>Max Simultaneous Holds (1-5)</label><input id="reqMaxAuto" type="number" min="1" max="5"></div>
+          <div><label>Dates (YYYYMMDD, comma-separated)</label><input id="reqDates"></div>
+          <div><label>Primary Date (P1)</label><input id="reqPrimaryDate"></div>
+        </div>
+        <div class="check-line">
+          <input id="reqAutoBook" type="checkbox">
+          <label for="reqAutoBook" style="margin:0;color:var(--text);">Auto-Book when matching show appears</label>
+        </div>
+        <div class="grid">
+          <div><label>Auto-Book Tiers (comma, e.g. 1,2,3)</label><input id="reqAutoTiers"></div>
+          <div><label>Seat Monitor Every N Polls</label><input id="reqSeatMonN" type="number" min="1" max="20"></div>
+          <div><label>Peak Poll Interval (sec)</label><input id="reqPeakSec" type="number" min="30"></div>
+          <div><label>Off-Peak Poll Interval (sec)</label><input id="reqOffPeakSec" type="number" min="60"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Theatres &amp; Screen Priorities</h2>
+        <div id="watchesContainer"></div>
+        <div class="btn-row">
+          <button onclick="addWatch()">+ Add Theatre</button>
+          <button class="btn-primary" onclick="saveConfigs()">Save Requirements</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SEATS & PREFERENCES -->
+    <section id="tab-seats" class="tab-panel hidden">
+      <div class="card">
+        <h2>Screen Seat Profiles (Visual Preview)</h2>
+        <div id="profilesContainer"></div>
+        <div class="btn-row">
+          <button onclick="addProfile()">+ Add Screen Profile</button>
+          <button class="btn-primary" onclick="saveConfigs()">Save Preferences</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Contact, Notifications &amp; Browser</h2>
+        <div class="grid">
+          <div><label>Checkout Email</label><input id="prefEmail" type="email"></div>
+          <div><label>Checkout Mobile</label><input id="prefPhone"></div>
+          <div><label>Discord Webhook URL</label><input id="prefDiscordUrl" type="password" placeholder="Paste webhook URL"></div>
+          <div><label>ntfy Topic</label><input id="prefNtfyTopic"></div>
+        </div>
+        <div class="check-line">
+          <input id="prefDiscordEn" type="checkbox">
+          <label for="prefDiscordEn" style="margin:0;color:var(--text);">Discord Enabled</label>
+        </div>
+        <div class="check-line">
+          <input id="prefNtfyEn" type="checkbox">
+          <label for="prefNtfyEn" style="margin:0;color:var(--text);">ntfy Enabled</label>
+        </div>
+        <div class="check-line">
+          <input id="prefUseChrome" type="checkbox">
+          <label for="prefUseChrome" style="margin:0;color:var(--text);">Use Chrome Profiles (booking..booking-4)</label>
+        </div>
+        <div class="btn-row">
+          <button onclick="testAlerts()">Test Alerts</button>
+          <button class="btn-primary" onclick="saveConfigs()">Save Preferences</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: LOGS -->
+    <section id="tab-logs" class="tab-panel hidden">
+      <div class="card">
+        <h2>Live Logs
+          <select id="logFilter" onchange="loadLogs()" style="width:auto;padding:4px 8px;font-size:.78rem;">
+            <option value="ALL">All</option>
+            <option value="ALERT">Alerts Only</option>
+            <option value="BOOK">Booking Only</option>
+            <option value="ERROR">Warnings / Errors</option>
+          </select>
+        </h2>
+        <div id="logBox" class="log-box">Loading logs...</div>
+        <div class="btn-row" style="grid-template-columns:1fr;">
+          <button onclick="loadLogs()">Refresh Logs</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="active" onclick="switchTab('status', this)">Status</button>
+    <button onclick="switchTab('movies', this)">Movies</button>
+    <button onclick="switchTab('seats', this)">Seats</button>
+    <button onclick="switchTab('logs', this)">Logs</button>
+  </nav>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>

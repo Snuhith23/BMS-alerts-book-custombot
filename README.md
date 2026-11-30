@@ -38,21 +38,22 @@ playwright install chromium
 ```
 *(Requires Google Chrome installed for the `booking` checkout windows, or it falls back to Playwright Chromium.)*
 
-### 2. Run the Setup Wizard (Terminal or Web UI)
+### 2. Run the Mobile PWA Dashboard (iOS & Android) or Setup Wizard
 
-**Option A — Local Web UI (Recommended):**
+**Option A — Mobile-First PWA Dashboard (Recommended for iOS, Android & Desktop):**
 ```bash
-python setup.py --web
+python dashboard.py
+# Or on Windows PowerShell:
+.\start-bms-watcher.ps1 -Dashboard
 ```
-Opens a local page at `http://127.0.0.1:8765` where you can:
-- Enter your email & mobile number
-- Paste your Discord Webhook URL and/or ntfy topic, and click **Send Test Alert**
-- Set movie name, dates, ticket count (`1–6`), and paste any BookMyShow theatre URL
-- Set your preferred rows, seat numbers, and center seats
+- Open the printed URL on your phone (on same Wi-Fi, over **Tailscale**, or via `cloudflared tunnel --url http://127.0.0.1:8765`).
+- Set a PIN on first open, then tap **Share → Add to Home Screen** (iOS Safari) or **Install App** (Android Chrome).
+- Manage **Status / Start & Stop / Dry Poll / Reset Holds / Movies / Visual Seat Ranges / Logs** right from your phone.
 
-**Option B — Interactive Terminal Wizard:**
+**Option B — Local Setup Web UI or Terminal Wizard:**
 ```bash
-python setup.py
+python setup.py --web   # Simple one-page setup configurator
+python setup.py         # Interactive terminal wizard
 ```
 
 **Option C — Manual Copy:**

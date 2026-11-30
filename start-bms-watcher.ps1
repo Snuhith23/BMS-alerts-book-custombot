@@ -38,6 +38,8 @@ param(
     [switch]$ResetBookings,
     [switch]$Setup,
     [switch]$SetupWeb,
+    [switch]$Dashboard,
+    [int]$Port = 8765,
     [switch]$TestNotify,
     [switch]$TestDiscord,
     [switch]$TestNtfy,
@@ -71,6 +73,12 @@ if ($Setup) {
 if ($SetupWeb) {
     Push-Location $ScriptDir
     & $Python (Join-Path $ScriptDir "setup.py") --web
+    Pop-Location
+    return
+}
+if ($Dashboard) {
+    Push-Location $ScriptDir
+    & $Python (Join-Path $ScriptDir "dashboard.py") --port $Port
     Pop-Location
     return
 }
