@@ -312,6 +312,268 @@ def pick_best_seats(
     return [], "preferred_range_full"
 
 
+def _parse_seats_by_row(avail_labels: list[str]) -> dict[str, dict[int, str]]:
+    """Group seat labels (e.g. 'M18', 'I-23') by uppercase row -> {seat_num: label}."""
+    by_row: dict[str, dict[int, str]] = {}
+    for label in avail_labels:
+        m = re.match(r"^([A-Za-z]+)-?(\d+)$", str(label).strip())
+        if not m:
+            continue
+        row = m.group(1).upper()
+        num = int(m.group(2))
+        by_row.setdefault(row, {})[num] = label
+    return by_row
+
+
+def _filter_non_corner_nums(
+    nums: list[int],
+    row_max: int | None = None,
+    exclude_corner: int = 4,
+) -> list[int]:
+    """Exclude extreme left (1..exclude_corner) and extreme right (last exclude_corner) seats."""
+    if exclude_corner <= 0:
+        return list(nums)
+    min_ok = exclude_corner + 1
+    max_ok = (row_max - exclude_corner) if (row_max is not None and row_max >= exclude_corner * 2 + 2) else None
+    out = []
+    for n in nums:
+        if n < min_ok:
+            continue
+        if max_ok is not None and n > max_ok:
+            continue
+        out.append(n)
+    return out
+
+
+def _contiguous_runs(
+    sorted_nums: list[int],
+    aisle_set: set[tuple[int, int]] | None = None,
+) -> list[list[int]]:
+    """Split sorted seat numbers into consecutive runs not crossing physical aisles."""
+    if not sorted_nums:
+        return []
+    aisles = aisle_set or set()
+    runs: list[list[int]] = [[sorted_nums[0]]]
+    for n in sorted_nums[1:]:
+        prev = runs[-1][-1]
+        if n == prev + 1 and (prev, n) not in aisles:
+            runs[-1].append(n)
+        else:
+            runs.append([n])
+    return runs
+
+
+def _best_block_in_rows(
+    by_row: dict[str, dict[int, str]],
+    rows: list[str],
+    k: int,
+    target_center: float,
+    aisle_breaks: dict[str, set[tuple[int, int]]] | None = None,
+    row_max_map: dict[str, int] | None = None,
+    exclude_corner: int = 4,
+    num_min: int | None = None,
+    num_max: int | None = None,
+    must_overlap: set[int] | None = None,
+    min_overlap: int = 0,
+    prefer_closer_to_center_across_rows: bool = False,
+) -> list[str] | None:
+    """Find best consecutive non-corner block of size k across candidate rows."""
+    candidates: list[tuple[tuple[float, int, float], list[str]]] = []
+    for row_idx, r in enumerate(rows):
+        row_map = by_row.get(r)
+        if not row_map:
+            continue
+        r_max = (row_max_map or {}).get(r)
+        allowed = _filter_non_corner_nums(sorted(row_map.keys()), r_max, exclude_corner=exclude_corner)
+        if num_min is not None:
+            allowed = [n for n in allowed if n >= num_min]
+        if num_max is not None:
+            allowed = [n for n in allowed if n <= num_max]
+        if len(allowed) < k:
+            continue
+        aisles = (aisle_breaks or {}).get(r, set())
+        for run in _contiguous_runs(allowed, aisles):
+            if len(run) < k:
+                continue
+            for i in range(len(run) - k + 1):
+                blk = run[i : i + k]
+                if must_overlap and len(set(blk) & must_overlap) < min_overlap:
+                    continue
+                avg_dist = abs((sum(blk) / k) - target_center)
+                score = (avg_dist, row_idx, abs(blk[0] - target_center)) if prefer_closer_to_center_across_rows else (float(row_idx), 0, avg_dist)
+                candidates.append((score, [row_map[n] for n in blk]))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def pick_reopened_seats(
+    avail_labels: list[str],
+    profile: dict | None,
+    count: int,
+    strategy: dict | None = None,
+    aisle_breaks: dict[str, set[tuple[int, int]]] | None = None,
+    row_max_map: dict[str, int] | None = None,
+    is_topup: bool = False,
+) -> tuple[list[str], str]:
+    """Select best non-corner seats when a sold-out show reopens or releases seats.
+
+    Initial hold (`is_topup=False`):
+      1. Try `count` down to `minSeatsMandatory` (default 4) in `mainCenter` / `preferred_rows_in_range`.
+      2. If `allowCenter3Seats` is enabled and 3 consecutive `mainCenter` seats are open on
+         `mainCenter.row`, pick those 3 BEFORE any 4+ side/alternative seats.
+      3. Try `count` down to `minSeatsMandatory` in `alternativeRange`.
+      4. If `allowOutsideRangeNonCorner`, try `count` down to `minSeatsMandatory` across all
+         non-front non-corner rows closest to `target_center`.
+
+    Follow-up watch (`is_topup=True`):
+      Search sizes `count` down to `2` (`6 -> 5 -> 4 -> 3 -> 2`) across tiers, non-corner only.
+    """
+    strategy = strategy or {}
+    rules = strategy.get("reopenedRules") or {}
+    min_mandatory = int(rules.get("minSeatsMandatory", 4))
+    allow_center_3 = bool(rules.get("allowCenter3Seats", True))
+    exclude_corner = int(rules.get("excludeCornerCount", 4))
+    allow_outside = bool(rules.get("allowOutsideRangeNonCorner", True))
+
+    by_row = _parse_seats_by_row(avail_labels)
+    if not by_row:
+        return [], "no_available_seats"
+
+    profile = profile or {}
+    pref_rows = [r.upper() for r in (profile.get("rows") or [])]
+    seat_range = profile.get("seatRange") or {}
+    pref_min = seat_range.get("min")
+    pref_max = seat_range.get("max")
+
+    alt_cfg = profile.get("alternativeRange") or {}
+    alt_rows = [r.upper() for r in (alt_cfg.get("rows") or [])]
+    alt_range = alt_cfg.get("seatRange") or {}
+    alt_min = alt_range.get("min")
+    alt_max = alt_range.get("max")
+
+    mc = profile.get("mainCenter") or {}
+    center_row = (mc.get("row") or "").upper()
+    center_seats = [int(x) for x in (mc.get("seats") or [])]
+    if center_seats:
+        target_center = sum(center_seats) / len(center_seats)
+    elif pref_min is not None and pref_max is not None:
+        target_center = (pref_min + pref_max) / 2.0
+    else:
+        target_center = 15.0
+
+    # Other rows (excluding very front A/B/C unless listed in profile) sorted near preferred rows
+    seen_rows = set(pref_rows) | set(alt_rows)
+    avoid_front = {"A", "B", "C"} - seen_rows
+    anchor_row = center_row or (pref_rows[0] if pref_rows else "I")
+    anchor_ord = ord(anchor_row[0]) if anchor_row else ord("I")
+    other_rows = sorted(
+        [r for r in by_row.keys() if r not in seen_rows and r not in avoid_front],
+        key=lambda r: (abs(ord(r[0]) - anchor_ord), 0 if r[0] >= anchor_row[0] else 1, r),
+    )
+    all_non_front_rows = list(dict.fromkeys(pref_rows + alt_rows + other_rows))
+
+    mc_overlap = set(center_seats) if center_seats else None
+    mc_min_ov = min(2, len(center_seats)) if center_seats else 0
+
+    if is_topup:
+        for k in range(count, 1, -1):
+            if center_row:
+                blk = _best_block_in_rows(
+                    by_row, [center_row], k, target_center,
+                    aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                    exclude_corner=exclude_corner, num_min=pref_min, num_max=pref_max,
+                    must_overlap=mc_overlap, min_overlap=mc_min_ov,
+                )
+                if blk:
+                    return blk, f"topup_main_center_{k}"
+            if pref_rows:
+                blk = _best_block_in_rows(
+                    by_row, pref_rows, k, target_center,
+                    aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                    exclude_corner=exclude_corner, num_min=pref_min, num_max=pref_max,
+                )
+                if blk:
+                    return blk, f"topup_pref_range_{k}"
+            if alt_rows:
+                blk = _best_block_in_rows(
+                    by_row, alt_rows, k, target_center,
+                    aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                    exclude_corner=exclude_corner, num_min=alt_min, num_max=alt_max,
+                )
+                if blk:
+                    return blk, f"topup_alt_range_{k}"
+            if allow_outside and all_non_front_rows:
+                blk = _best_block_in_rows(
+                    by_row, all_non_front_rows, k, target_center,
+                    aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                    exclude_corner=exclude_corner,
+                    prefer_closer_to_center_across_rows=True,
+                )
+                if blk:
+                    return blk, f"topup_non_corner_{k}"
+        return [], "topup_no_non_corner_pair"
+
+    # Initial reopened hold (`is_topup=False`)
+    # 1. Try count down to min_mandatory (6..4) in main_center & preferred_rows_in_range
+    for k in range(count, max(min_mandatory, 1) - 1, -1):
+        if center_row:
+            blk = _best_block_in_rows(
+                by_row, [center_row], k, target_center,
+                aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                exclude_corner=exclude_corner, num_min=pref_min, num_max=pref_max,
+                must_overlap=mc_overlap, min_overlap=mc_min_ov,
+            )
+            if blk:
+                return blk, f"reopened_main_center_{k}"
+        if pref_rows:
+            blk = _best_block_in_rows(
+                by_row, pref_rows, k, target_center,
+                aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                exclude_corner=exclude_corner, num_min=pref_min, num_max=pref_max,
+            )
+            if blk:
+                return blk, f"reopened_pref_range_{k}"
+
+    # 2. Exception: 3 consecutive seats in mainCenter beat 4+ side/alt seats elsewhere
+    if allow_center_3 and count >= 3 and center_row and center_seats:
+        center3_ov = min(3, len(center_seats))
+        blk = _best_block_in_rows(
+            by_row, [center_row], 3, target_center,
+            aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+            exclude_corner=exclude_corner,
+            must_overlap=mc_overlap, min_overlap=center3_ov,
+        )
+        if blk:
+            return blk, "reopened_main_center_3"
+
+    # 3. Try count down to min_mandatory (6..4) in alternativeRange
+    for k in range(count, max(min_mandatory, 1) - 1, -1):
+        if alt_rows:
+            blk = _best_block_in_rows(
+                by_row, alt_rows, k, target_center,
+                aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                exclude_corner=exclude_corner, num_min=alt_min, num_max=alt_max,
+            )
+            if blk:
+                return blk, f"reopened_alt_range_{k}"
+
+    # 4. Try count down to min_mandatory (6..4) anywhere non-corner & non-front, closest to center
+    if allow_outside and all_non_front_rows:
+        for k in range(count, max(min_mandatory, 1) - 1, -1):
+            blk = _best_block_in_rows(
+                by_row, all_non_front_rows, k, target_center,
+                aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                exclude_corner=exclude_corner,
+                prefer_closer_to_center_across_rows=True,
+            )
+            if blk:
+                return blk, f"reopened_non_corner_{k}"
+
+    return [], "reopened_min_seats_unavailable"
+
+
 def find_alternative_seat_blocks(
     available_labels: list[str],
     profile: dict | None,
@@ -433,7 +695,7 @@ def notify_order_ready(
         log=log,
         file_path=qr_image_path,
     )
-    send_ntfy(cfg, title, body, url=order_url, priority="urgent", tags="ticket,link", log=log)
+    send_ntfy(cfg, title, body, url=order_url, priority="urgent", tags="ticket,link", file_path=qr_image_path, log=log)
 
 
 def notify_qr_expiring_warning(
@@ -509,7 +771,7 @@ def notify_qr_regenerated(
         log=log,
         file_path=qr_image_path,
     )
-    send_ntfy(cfg, title, body, url=order_url, priority="urgent", tags="arrows_counterclockwise,ticket", log=log)
+    send_ntfy(cfg, title, body, url=order_url, priority="urgent", tags="arrows_counterclockwise,ticket", file_path=qr_image_path, log=log)
 
 
 def notify_seats_unavailable(
@@ -967,6 +1229,9 @@ async def extract_canvas_seats(page) -> tuple[dict[str, tuple[float, float]], di
                 if (!diffs.length) continue;
                 diffs.sort((a, b) => a - b);
                 const medianDx = diffs[Math.floor(diffs.length / 2)];
+                if (arr.length) {
+                    (aisles.__rowMax__ = aisles.__rowMax__ || {})[r] = Math.max(...arr.map(x => x.n));
+                }
                 for (let i = 1; i < arr.length; i++) {
                     const dx = Math.abs(arr[i].px - arr[i-1].px);
                     if (Math.abs(arr[i].n - arr[i-1].n) === 1 && dx > medianDx * 1.65) {
@@ -978,11 +1243,14 @@ async def extract_canvas_seats(page) -> tuple[dict[str, tuple[float, float]], di
         }"""
     )
     coords = {k: (float(v[0]), float(v[1])) for k, v in (raw_res.get("out") or {}).items()}
+    raw_aisles = dict(raw_res.get("aisles") or {})
+    raw_row_max = raw_aisles.pop("__rowMax__", {}) or {}
+    row_max_map = {str(r).upper(): int(m) for r, m in raw_row_max.items()}
     aisle_breaks = {
         r: {(int(a), int(b)) for a, b in pairs}
-        for r, pairs in (raw_res.get("aisles") or {}).items()
+        for r, pairs in raw_aisles.items()
     }
-    return coords, aisle_breaks
+    return coords, aisle_breaks, row_max_map
 
 
 async def extract_available_seat_labels(page, zone: str | None) -> list[str]:
@@ -1265,6 +1533,59 @@ async def wait_for_order_summary(page, timeout_ms: int) -> str | None:
         return m.group(0) if m else None
 
 
+def _resolve_contact_for_slot(cfg: dict, slot_index: int = 0) -> tuple[str, str]:
+    """Pick a contact credential (email, phone) from cfg['contacts'] assigned to this slot.
+
+    Slots 1..N map deterministically to contacts[0..N-1] (wrapping modulo len(contacts)).
+    Slot 0 (direct CLI run) uses contacts[0]. Falls back to cfg['contact'].
+    """
+    raw_list = cfg.get("contacts") or []
+    contacts = [
+        c for c in raw_list
+        if isinstance(c, dict) and ((c.get("email") or "").strip() or (c.get("phone") or "").strip())
+    ]
+    if contacts:
+        idx = ((slot_index - 1) % len(contacts)) if slot_index >= 1 else 0
+        chosen = contacts[idx]
+        return str(chosen.get("email") or "").strip(), str(chosen.get("phone") or "").strip()
+    contact = cfg.get("contact") or {}
+    return str(contact.get("email") or "").strip(), str(contact.get("phone") or "").strip()
+
+
+async def update_seat_count_on_layout(page, new_count: int, log: logging.Logger) -> bool:
+    """Change BMS seat quantity on the seat-layout page via the top-bar '<N> Tickets' button."""
+    if new_count <= 0:
+        return False
+    log.info(f"[SEAT] Updating seat quantity on layout from default to {new_count} ticket(s)...")
+    try:
+        triggers = [
+            "button:has-text('Ticket')",
+            "[role='button']:has-text('Ticket')",
+            "div:text-matches('^\\\\d+\\\\s+Tickets?$', 'i')",
+            "span:text-matches('^\\\\d+\\\\s+Tickets?$', 'i')",
+        ]
+        clicked_trigger = False
+        for sel in triggers:
+            loc = page.locator(sel).first
+            try:
+                if await loc.count() > 0 and await loc.is_visible():
+                    await loc.click(timeout=3_000)
+                    clicked_trigger = True
+                    break
+            except Exception:
+                continue
+        if not clicked_trigger:
+            log.warning("[SEAT] Could not locate '<N> Tickets' selector to change seat count.")
+            return False
+        await page.wait_for_timeout(700)
+        ok = await handle_seat_count_modal(page, new_count, log)
+        await page.wait_for_timeout(1_000)
+        return ok
+    except Exception as exc:
+        log.warning(f"[SEAT] Failed updating seat count to {new_count}: {exc}")
+        return False
+
+
 async def inspect_show_seats(
     cfg: dict,
     ctx,
@@ -1278,6 +1599,8 @@ async def inspect_show_seats(
     attr: str = "",
     profile_id: str | None = None,
     seat_count: int | None = None,
+    reopened_mode: bool = False,
+    is_topup: bool = False,
     timeout_sec: int = 30,
     log: logging.Logger | None = None,
 ) -> dict:
@@ -1292,7 +1615,7 @@ async def inspect_show_seats(
     strategy = cfg.get("seatSelectionStrategy") or {}
     timeout_ms = timeout_sec * 1000
 
-    _, profile = match_screen_profile(
+    matched_pid, profile = match_screen_profile(
         theatre.get("code", ""),
         screen,
         dimension,
@@ -1339,12 +1662,25 @@ async def inspect_show_seats(
         except PWTimeout:
             return {"ok": False, "picked": [], "reason": "seat_layout_timeout", "availCount": 0}
 
-        canvas_coords, aisle_breaks = await extract_canvas_seats(page)
+        canvas_coords, aisle_breaks, row_max_map = await extract_canvas_seats(page)
         avail_labels = list(canvas_coords.keys()) if canvas_coords else await extract_available_seat_labels(page, zone)
         if not avail_labels:
             return {"ok": True, "picked": [], "reason": "no_available_seats", "availCount": 0}
 
-        picked, reason = pick_best_seats(avail_labels, profile, count, strategy, aisle_breaks=aisle_breaks)
+        reopened_profiles = set((strategy.get("reopenedRules") or {}).get("enabledForProfiles") or [])
+        use_reopened = bool(reopened_mode and (not reopened_profiles or (matched_pid in reopened_profiles)))
+        if use_reopened:
+            picked, reason = pick_reopened_seats(
+                avail_labels,
+                profile,
+                count,
+                strategy,
+                aisle_breaks=aisle_breaks,
+                row_max_map=row_max_map,
+                is_topup=is_topup,
+            )
+        else:
+            picked, reason = pick_best_seats(avail_labels, profile, count, strategy, aisle_breaks=aisle_breaks)
         return {
             "ok": True,
             "picked": picked,
@@ -1377,6 +1713,9 @@ async def book_show(
     seat_count: int | None = None,
     explicit_seat_ids: list[str] | None = None,
     zone_override: str | None = None,
+    reopened_mode: bool = False,
+    is_topup: bool = False,
+    capture_qr: bool | None = None,
     dry_run: bool = False,
     visible: bool = False,
     no_notify: bool = False,
@@ -1392,9 +1731,8 @@ async def book_show(
     or launch its own when called standalone.
     """
     log = log or logging.getLogger("book-seats")
-    contact = cfg.get("contact") or {}
-    email = contact.get("email", "")
-    phone = contact.get("phone", "")
+    email, phone = _resolve_contact_for_slot(cfg, slot_index)
+    log.info(f"[BOOK] Using contact slot #{slot_index or 1}: {email} / {phone}")
     booking_cfg = cfg.get("booking") or {}
     count = seat_count or int(booking_cfg.get("seatCount", 4))
     strategy = cfg.get("seatSelectionStrategy") or {}
@@ -1511,11 +1849,24 @@ async def book_show(
             log.error("[BOOK] Seat layout did not load.")
             return {"ok": False, "stage": "seat_layout", "orderUrl": None}
 
-        canvas_coords, aisle_breaks = await extract_canvas_seats(page)
+        canvas_coords, aisle_breaks, row_max_map = await extract_canvas_seats(page)
         avail_labels = list(canvas_coords.keys()) if canvas_coords else await extract_available_seat_labels(page, zone)
+
+        reopened_profiles = set((strategy.get("reopenedRules") or {}).get("enabledForProfiles") or [])
+        use_reopened = bool(reopened_mode and (not reopened_profiles or (matched_pid in reopened_profiles)))
 
         if explicit_seat_ids:
             picked, reason = explicit_seat_ids, "explicit_cli"
+        elif use_reopened:
+            picked, reason = pick_reopened_seats(
+                avail_labels,
+                profile,
+                count,
+                strategy,
+                aisle_breaks=aisle_breaks,
+                row_max_map=row_max_map,
+                is_topup=is_topup,
+            )
         else:
             picked, reason = pick_best_seats(avail_labels, profile, count, strategy, aisle_breaks=aisle_breaks)
 
@@ -1541,6 +1892,14 @@ async def book_show(
                 while not page.is_closed():
                     await asyncio.sleep(2)
             return {"ok": False, "stage": reason, "orderUrl": None, "alternatives": alt_text}
+
+        if not explicit_seat_ids and len(picked) != count:
+            if await update_seat_count_on_layout(page, len(picked), log):
+                new_coords, new_aisles, new_row_max = await extract_canvas_seats(page)
+                if new_coords:
+                    canvas_coords = new_coords
+                    aisle_breaks = new_aisles
+                    row_max_map = new_row_max
 
         if canvas_coords:
             # Click seat closest to mainCenter first so BMS auto-select anchors on center seats
@@ -1593,11 +1952,14 @@ async def book_show(
                 pass
 
             browser_cfg = cfg.get("browser") or {}
-            capture_qr = bool(browser_cfg.get("captureAndSendQr", False))
+            send_qr_reopened = bool((strategy.get("reopenedRules") or {}).get("sendQrOnDiscordAndNtfy", True))
+            force_qr = capture_qr if capture_qr is not None else (use_reopened and send_qr_reopened)
+            capture_qr_active = bool(browser_cfg.get("captureAndSendQr", False)) or bool(force_qr)
             qr_path = None
-            if capture_qr:
+            if capture_qr_active:
+                qr_slot_tag = f"slot{slot_index or 1}"
                 qr_path = await capture_upi_qr_screenshot(
-                    page, Path("./logs/upi-qr-latest.png"), log
+                    page, Path(f"./logs/upi-qr-{qr_slot_tag}.png"), log
                 )
 
             notify_order_ready(
@@ -1616,7 +1978,7 @@ async def book_show(
             keep_until_closed = bool(browser_cfg.get("keepOrderTabOpenUntilClosed", True))
             keep_sec = int(browser_cfg.get("keepOrderTabOpenSeconds", 600))
             if own_ctx and (keep_until_closed or keep_sec > 0):
-                if keep_until_closed and not capture_qr:
+                if keep_until_closed and not capture_qr_active:
                     log.info(
                         "[BOOK] Leaving Order Summary Chrome window open and untouched until you close it..."
                     )
@@ -1628,8 +1990,8 @@ async def book_show(
                     regen_at = int(browser_cfg.get("qrRegenerateAtSecondsLeft", 10))
                     regen_only_center = bool(browser_cfg.get("regenerateQrOnlyForMainCenter", True))
                     max_regens = int(browser_cfg.get("maxQrRegenerations", 3))
-                    is_main_center = reason.startswith("main_center")
-                    regen_enabled = capture_qr and (is_main_center or not regen_only_center)
+                    is_main_center = reason.startswith(("main_center", "reopened_main_center", "topup_main_center"))
+                    regen_enabled = capture_qr_active and (is_main_center or not regen_only_center)
 
                     log.info(
                         f"[BOOK] Keeping Order Summary window open for up to {keep_sec}s "

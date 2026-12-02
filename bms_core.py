@@ -107,6 +107,7 @@ def load_universal_config(
             "email": (req.get("booking") or {}).get("email", ""),
             "phone": (req.get("booking") or {}).get("phone", ""),
         },
+        "contacts": prefs.get("contacts") or [],
         "browser": prefs.get("browser") or {},
         "ntfy": notif_sec.get("ntfy") or req.get("ntfy") or {},
         "discord": notif_sec.get("discord") or req.get("discord") or {},
@@ -192,6 +193,7 @@ def send_ntfy(
     priority: str = "urgent",
     tags: str = "movie_camera,ticket",
     log: logging.Logger | None = None,
+    file_path: str | Path | None = None,
 ) -> bool:
     ntfy = cfg.get("ntfy", {})
     if not ntfy.get("enabled"):
@@ -211,10 +213,20 @@ def send_ntfy(
         headers["Click"] = url
 
     try:
-        resp = requests.post(endpoint, data=body.encode("utf-8"), headers=headers, timeout=15)
+        fp = Path(file_path) if file_path else None
+        if fp and fp.exists():
+            # Send image attachment directly so iOS/Android ntfy displays the QR inline
+            img_headers = dict(headers)
+            img_headers["Filename"] = fp.name
+            safe_msg = body.replace("\n", " | ")[:300].encode("latin-1", errors="ignore").decode("latin-1").strip()
+            if safe_msg:
+                img_headers["Message"] = safe_msg
+            resp = requests.put(endpoint, data=fp.read_bytes(), headers=img_headers, timeout=20)
+        else:
+            resp = requests.post(endpoint, data=body.encode("utf-8"), headers=headers, timeout=15)
         resp.raise_for_status()
         if log:
-            log.info(f"ntfy sent -> {endpoint} | {safe_title}")
+            log.info(f"ntfy sent -> {endpoint} | {safe_title}" + (f" + {fp.name}" if fp and fp.exists() else ""))
         return True
     except Exception as e:
         if log:

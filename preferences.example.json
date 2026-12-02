@@ -4,6 +4,9 @@
     "email": "your-email@example.com",
     "phone": "9999999999"
   },
+  "contacts": [
+    { "email": "your-email@example.com", "phone": "9999999999" }
+  ],
   "browser": {
     "useChromeProfile": true,
     "chromeChannel": "chrome",
@@ -71,7 +74,15 @@
     "includeAlternativesInNotify": true,
     "requireConsecutive": true,
     "allowSplitIfUnavailable": false,
-    "preferredZone": "GOLD"
+    "preferredZone": "GOLD",
+    "reopenedRules": {
+      "enabledForProfiles": ["theatre1-top-screen"],
+      "minSeatsMandatory": 4,
+      "allowCenter3Seats": true,
+      "excludeCornerCount": 4,
+      "allowOutsideRangeNonCorner": true,
+      "sendQrOnDiscordAndNtfy": true
+    }
   },
   "screenProfiles": {
     "theatre1-top-screen": {

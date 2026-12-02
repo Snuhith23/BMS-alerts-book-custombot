@@ -740,16 +740,22 @@ async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
     allowed_tiers = set(booking_cfg.get("autoBookTiers") or [1, 2, 3, 4])
     only_avail = bool(booking_cfg.get("onlyAvailableForAutoBook", True))
     booked_map = state.setdefault("bookedSessions", {})
+    reopened_rules = (cfg.get("seatSelectionStrategy") or {}).get("reopenedRules") or {}
+    reopened_profiles = set(reopened_rules.get("enabledForProfiles") or [])
+    send_qr_reopened = bool(reopened_rules.get("sendQrOnDiscordAndNtfy", True))
 
     # Collect every matching show across updates, sorted strictly by priority + timing
     candidates: list[tuple[dict, dict]] = []
     for u in pending_updates:
+        verb_upper = str(u.get("verb") or "").upper()
+        is_topup_or_upgrade_u = ("TOP-UP" in verb_upper) or ("UPGRADE" in verb_upper)
         for s in u["alert_shows"]:
             if s["tier"] not in allowed_tiers:
                 continue
             if only_avail and s.get("avail") == "0":
                 continue
-            if s["key"] in booked_map:
+            is_topup_or_upgrade = is_topup_or_upgrade_u or bool(s.get("isTopup")) or bool(s.get("isUpgrade"))
+            if s["key"] in booked_map and not is_topup_or_upgrade:
                 continue
             candidates.append((u, s))
 
@@ -781,7 +787,7 @@ async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
                 continue
         except Exception:
             pass
-        already_succeeded += 1
+        already_succeeded += max(1, int(v.get("activeHoldsCount", 1)))
 
     slots_left = max_auto - already_succeeded
     if slots_left <= 0:
@@ -800,6 +806,20 @@ async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
 
     async def _book_one(slot_idx: int, u: dict, s: dict):
         w = u["watch"]
+        verb_upper = str(u.get("verb") or "").upper()
+        is_reopened_alert = (
+            bool(s.get("isReopened"))
+            or ("REOPENED" in verb_upper)
+            or ("RELEASED" in verb_upper)
+            or ("TOP-UP" in verb_upper)
+        )
+        is_reopened_profile = (not reopened_profiles) or (s.get("profileId") in reopened_profiles)
+        use_reopened = bool(is_reopened_alert and is_reopened_profile)
+        is_topup_alert = bool(s.get("isTopup")) or ("TOP-UP" in verb_upper)
+        force_qr = True if (use_reopened and send_qr_reopened) else None
+        prev_book = s.get("_prevBook") or booked_map.get(s["key"])
+        prev_ok = isinstance(prev_book, dict) and prev_book.get("ok") and not prev_book.get("expired")
+
         try:
             res = await book_show_fn(
                 cfg=cfg,
@@ -812,26 +832,51 @@ async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
                 dimension=s.get("dimension", ""),
                 attr=s.get("attr", ""),
                 profile_id=s.get("profileId"),
+                reopened_mode=use_reopened,
+                is_topup=is_topup_alert,
+                capture_qr=force_qr,
                 visible=use_chrome_profile,
                 slot_index=slot_idx,
                 ctx=None if use_chrome_profile else ctx,
                 log=log,
             )
-            booked_map[s["key"]] = {
-                "date": u["date"],
-                "theatre": w["theatre"]["code"],
-                "time": s["time"],
-                "ok": bool(res.get("ok")),
-                "stage": res.get("stage"),
-                "orderUrl": res.get("orderUrl"),
-                "seats": res.get("seats", []),
-                "timestamp": datetime.now().isoformat(timespec="seconds"),
-            }
+            new_seats = list(res.get("seats") or [])
+            if res.get("ok"):
+                prev_seats = list(prev_book.get("seats") or []) if prev_ok else []
+                prev_holds = int(prev_book.get("activeHoldsCount", 1)) if prev_ok else 0
+                combined_seats = prev_seats + [x for x in new_seats if x not in prev_seats]
+                booked_map[s["key"]] = {
+                    "date": u["date"],
+                    "theatre": w["theatre"]["code"],
+                    "time": s["time"],
+                    "ok": True,
+                    "stage": res.get("stage"),
+                    "orderUrl": res.get("orderUrl"),
+                    "seats": combined_seats,
+                    "seatsBookedCount": len(combined_seats),
+                    "activeHoldsCount": prev_holds + 1,
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                }
+            elif not prev_ok:
+                booked_map[s["key"]] = {
+                    "date": u["date"],
+                    "theatre": w["theatre"]["code"],
+                    "time": s["time"],
+                    "ok": False,
+                    "stage": res.get("stage"),
+                    "orderUrl": res.get("orderUrl"),
+                    "seats": new_seats,
+                    "seatsBookedCount": 0,
+                    "activeHoldsCount": 0,
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                }
             save_state(state)
         except Exception as exc:
             log.exception(f"Auto-book error for {w['theatre']['code']} {u['date']} {s['time']}: {exc}")
 
-    await asyncio.gather(*[_book_one(idx + 1, u, s) for idx, (u, s) in enumerate(batch)])
+    await asyncio.gather(*[
+        _book_one(already_succeeded + idx + 1, u, s) for idx, (u, s) in enumerate(batch)
+    ])
 
 
 async def monitor_available_show_seats(
@@ -857,10 +902,15 @@ async def monitor_available_show_seats(
 
     monitor_tiers = set(sm_cfg.get("tiers") or [1, 2, 3])
     upgrade_center = bool(sm_cfg.get("upgradeToMainCenter", True))
+    booking_cfg = cfg.get("booking") or {}
+    target_seat_count = int(booking_cfg.get("seatCount", 6))
+    reopened_rules = (cfg.get("seatSelectionStrategy") or {}).get("reopenedRules") or {}
+    reopened_profiles = set(reopened_rules.get("enabledForProfiles") or [])
     booked_map = state.setdefault("bookedSessions", {})
     already_alerted_keys = {s["key"] for u in pending_updates for s in u["alert_shows"]}
 
-    targets_to_check: list[tuple[dict, str, dict, bool]] = []
+    # (watch, date, show, is_upgrade, is_topup, is_reopened_profile, prev_book)
+    targets_to_check: list[tuple[dict, str, dict, bool, bool, bool, dict | None]] = []
     for watch, date, shows, blocked, errored in results:
         if blocked or errored or not shows:
             continue
@@ -872,6 +922,7 @@ async def monitor_available_show_seats(
             if s["key"] in already_alerted_keys:
                 continue
 
+            is_reopened_profile = bool(reopened_profiles and (s.get("profileId") in reopened_profiles))
             prev_book = booked_map.get(s["key"])
             is_active_hold = (
                 isinstance(prev_book, dict)
@@ -880,11 +931,16 @@ async def monitor_available_show_seats(
             )
             prev_stage = str((prev_book or {}).get("stage") or "")
             if is_active_hold:
-                if not upgrade_center or prev_stage.startswith("main_center"):
+                seats_booked = int(prev_book.get("seatsBookedCount") or len(prev_book.get("seats") or []))
+                needs_topup = is_reopened_profile and 0 < seats_booked < target_seat_count
+                needs_upgrade = upgrade_center and not prev_stage.startswith(
+                    ("main_center", "reopened_main_center", "topup_main_center")
+                )
+                if not needs_topup and not needs_upgrade:
                     continue
-                targets_to_check.append((watch, date, s, True))
+                targets_to_check.append((watch, date, s, needs_upgrade, needs_topup, is_reopened_profile, prev_book))
             else:
-                targets_to_check.append((watch, date, s, False))
+                targets_to_check.append((watch, date, s, False, False, is_reopened_profile, prev_book))
 
     if not targets_to_check:
         return
@@ -892,7 +948,15 @@ async def monitor_available_show_seats(
     log.info(f"[SEAT-MON] Poll #{iteration}: checking seat maps for {len(targets_to_check)} available P1-P3 show(s)...")
     sem = asyncio.Semaphore(2)
 
-    async def _check_one(watch: dict, date: str, s: dict, is_upgrade: bool):
+    async def _check_one(
+        watch: dict,
+        date: str,
+        s: dict,
+        is_upgrade: bool,
+        is_topup: bool,
+        is_reopened_profile: bool,
+        prev_book: dict | None,
+    ):
         async with sem:
             res = await inspect_fn(
                 cfg=cfg,
@@ -906,35 +970,48 @@ async def monitor_available_show_seats(
                 dimension=s.get("dimension", ""),
                 attr=s.get("attr", ""),
                 profile_id=s.get("profileId"),
+                reopened_mode=is_reopened_profile,
+                is_topup=is_topup,
                 log=log,
             )
-            return watch, date, s, is_upgrade, res
+            return watch, date, s, is_upgrade, is_topup, is_reopened_profile, prev_book, res
 
-    checked = await asyncio.gather(*[_check_one(w, d, s, upg) for w, d, s, upg in targets_to_check])
+    checked = await asyncio.gather(*[_check_one(*t) for t in targets_to_check])
     released_updates: list[dict] = []
 
-    for watch, date, s, is_upgrade, res in checked:
+    for watch, date, s, is_upgrade, is_topup, is_reopened_profile, prev_book, res in checked:
         picked = res.get("picked") or []
         reason = str(res.get("reason") or "")
         if not picked:
             continue
-        if is_upgrade and not reason.startswith("main_center"):
+        if is_upgrade and not is_topup and not reason.startswith(
+            ("main_center", "reopened_main_center", "topup_main_center")
+        ):
             continue
 
-        booked_map.pop(s["key"], None)
         try:
             fmt_date = datetime.strptime(date, "%Y%m%d").strftime("%a, %d %b %Y")
         except ValueError:
             fmt_date = date
 
-        verb = "UPGRADE TO MAIN CENTER" if is_upgrade else "RELEASED SEATS AVAILABLE"
+        s_tagged = dict(s)
+        s_tagged["isReopened"] = is_reopened_profile
+        s_tagged["_prevBook"] = prev_book
+        if is_topup:
+            verb = "TOP-UP SEATS AVAILABLE"
+            s_tagged["isTopup"] = True
+        elif is_upgrade:
+            verb = "UPGRADE TO MAIN CENTER"
+            s_tagged["isUpgrade"] = True
+        else:
+            verb = "RELEASED SEATS AVAILABLE"
         log.info(f"  [SEAT-MON] {watch['theatre']['code']}/{date} {s['time']} -> {verb}: {picked} ({reason})")
         released_updates.append({
             "watch": watch,
             "date": date,
             "fmt_date": fmt_date,
             "verb": verb,
-            "alert_shows": [s],
+            "alert_shows": [s_tagged],
             "bms_url": build_url(watch["theatre"], date),
             "best_tier": s["tier"],
             "best_date_rank": s["dateRank"],
@@ -1099,10 +1176,13 @@ async def async_main():
                         and str((prev_map.get(s["key"]) or {}).get("avail", "")) == "0"
                         and s.get("avail") in ("1", "2")
                     ]
-                    if reopened_shows and not args.dry_run:
-                        booked_map = state.setdefault("bookedSessions", {})
+                    if reopened_shows:
                         for rs in reopened_shows:
-                            booked_map.pop(rs["key"], None)
+                            rs["isReopened"] = True
+                        if not args.dry_run:
+                            booked_map = state.setdefault("bookedSessions", {})
+                            for rs in reopened_shows:
+                                booked_map.pop(rs["key"], None)
 
                     is_new_date = watch["alertOn"].get("newDate", True) and len(prev_keys) == 0 and len(shows) > 0
                     has_new_slots = watch["alertOn"].get("newShowtime", True) and len(new_shows) > 0 and not is_new_date
