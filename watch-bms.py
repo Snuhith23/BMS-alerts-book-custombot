@@ -727,7 +727,45 @@ def _load_book_show_fn():
     return getattr(mod, "book_show", None) if mod else None
 
 
-async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
+def _must_buy_target_open_dates(
+    mb_cfg: dict,
+    pending_updates: list[dict] | None = None,
+    all_results: list | None = None,
+) -> set[str]:
+    """Return set of target must-buy dates where PCX 6 / Allu 1 currently has an open show."""
+    if not mb_cfg or not mb_cfg.get("enabled", False):
+        return set()
+    target_dates = {str(d).strip() for d in (mb_cfg.get("dates") or []) if str(d).strip()}
+    target_profiles = set(mb_cfg.get("enabledForProfiles") or [])
+    open_dates: set[str] = set()
+
+    for u in (pending_updates or []):
+        d = str(u.get("date") or "").strip()
+        if target_dates and d not in target_dates:
+            continue
+        for s in (u.get("alert_shows") or []):
+            if s.get("avail") in ("1", "2") and (not target_profiles or s.get("profileId") in target_profiles):
+                open_dates.add(d)
+
+    for _, d_raw, shows, blocked, errored in (all_results or []):
+        if blocked or errored or not shows:
+            continue
+        d = str(d_raw).strip()
+        if target_dates and d not in target_dates:
+            continue
+        for s in shows:
+            if s.get("avail") in ("1", "2") and (not target_profiles or s.get("profileId") in target_profiles):
+                open_dates.add(d)
+
+    return open_dates
+
+
+async def auto_book_updates(
+    ctx,
+    pending_updates: list[dict],
+    state: dict,
+    all_results: list | None = None,
+):
     booking_cfg = cfg.get("booking") or {}
     if not booking_cfg.get("autoBookOnMatch", False) or args.no_book:
         return
@@ -740,19 +778,35 @@ async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
     allowed_tiers = set(booking_cfg.get("autoBookTiers") or [1, 2, 3, 4])
     only_avail = bool(booking_cfg.get("onlyAvailableForAutoBook", True))
     booked_map = state.setdefault("bookedSessions", {})
-    reopened_rules = (cfg.get("seatSelectionStrategy") or {}).get("reopenedRules") or {}
+    strategy = cfg.get("seatSelectionStrategy") or {}
+    reopened_rules = strategy.get("reopenedRules") or {}
     reopened_profiles = set(reopened_rules.get("enabledForProfiles") or [])
     send_qr_reopened = bool(reopened_rules.get("sendQrOnDiscordAndNtfy", True))
 
-    # Collect every matching show across updates, sorted strictly by priority + timing
+    mb_rules = strategy.get("mustBuyDateRules") or {}
+    mb_enabled = bool(mb_rules.get("enabled", False))
+    mb_dates = {str(d).strip() for d in (mb_rules.get("dates") or []) if str(d).strip()}
+    mb_profiles = set(mb_rules.get("enabledForProfiles") or [])
+    mb_blocked_profiles = set(mb_rules.get("blockOtherProfilesOnTargetDates") or [])
+    mb_send_qr = bool(mb_rules.get("sendQrOnDiscordAndNtfy", True))
+    mb_open_dates = _must_buy_target_open_dates(mb_rules, pending_updates=pending_updates, all_results=all_results)
+
+    # Collect every matching show across updates, sorted strictly by must-buy date + priority + timing
     candidates: list[tuple[dict, dict]] = []
     for u in pending_updates:
+        u_date = str(u.get("date") or "").strip()
         verb_upper = str(u.get("verb") or "").upper()
         is_topup_or_upgrade_u = ("TOP-UP" in verb_upper) or ("UPGRADE" in verb_upper)
         for s in u["alert_shows"]:
             if s["tier"] not in allowed_tiers:
                 continue
             if only_avail and s.get("avail") == "0":
+                continue
+            if mb_enabled and u_date in mb_open_dates and s.get("profileId") in mb_blocked_profiles:
+                log.info(
+                    f"[MUST-BUY] Skipping {s.get('profileId')} on {u_date} ({s['time']}) "
+                    f"because PCX 6 / Allu 1 is open on {u_date}."
+                )
                 continue
             is_topup_or_upgrade = is_topup_or_upgrade_u or bool(s.get("isTopup")) or bool(s.get("isUpgrade"))
             if s["key"] in booked_map and not is_topup_or_upgrade:
@@ -761,6 +815,11 @@ async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
 
     candidates.sort(
         key=lambda item: (
+            0 if (
+                mb_enabled
+                and (not mb_dates or str(item[0].get("date") or "").strip() in mb_dates)
+                and (not mb_profiles or item[1].get("profileId") in mb_profiles)
+            ) else 1,
             item[1]["tier"],
             item[1]["dateRank"],
             item[1]["screenRank"],
@@ -815,8 +874,13 @@ async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
         )
         is_reopened_profile = (not reopened_profiles) or (s.get("profileId") in reopened_profiles)
         use_reopened = bool(is_reopened_alert and is_reopened_profile)
+        is_must_buy = bool(
+            mb_enabled
+            and (not mb_dates or str(u.get("date") or "").strip() in mb_dates)
+            and (not mb_profiles or s.get("profileId") in mb_profiles)
+        )
         is_topup_alert = bool(s.get("isTopup")) or ("TOP-UP" in verb_upper)
-        force_qr = True if (use_reopened and send_qr_reopened) else None
+        force_qr = True if ((is_must_buy and mb_send_qr) or (use_reopened and send_qr_reopened)) else None
         prev_book = s.get("_prevBook") or booked_map.get(s["key"])
         prev_ok = isinstance(prev_book, dict) and prev_book.get("ok") and not prev_book.get("expired")
 
@@ -851,6 +915,7 @@ async def auto_book_updates(ctx, pending_updates: list[dict], state: dict):
                     "time": s["time"],
                     "ok": True,
                     "stage": res.get("stage"),
+                    "reason": res.get("reason") or res.get("stage"),
                     "orderUrl": res.get("orderUrl"),
                     "seats": combined_seats,
                     "seatsBookedCount": len(combined_seats),
@@ -904,8 +969,15 @@ async def monitor_available_show_seats(
     upgrade_center = bool(sm_cfg.get("upgradeToMainCenter", True))
     booking_cfg = cfg.get("booking") or {}
     target_seat_count = int(booking_cfg.get("seatCount", 6))
-    reopened_rules = (cfg.get("seatSelectionStrategy") or {}).get("reopenedRules") or {}
+    strategy = cfg.get("seatSelectionStrategy") or {}
+    reopened_rules = strategy.get("reopenedRules") or {}
     reopened_profiles = set(reopened_rules.get("enabledForProfiles") or [])
+    mb_rules = strategy.get("mustBuyDateRules") or {}
+    mb_enabled = bool(mb_rules.get("enabled", False))
+    mb_dates = {str(d).strip() for d in (mb_rules.get("dates") or []) if str(d).strip()}
+    mb_profiles = set(mb_rules.get("enabledForProfiles") or [])
+    mb_blocked_profiles = set(mb_rules.get("blockOtherProfilesOnTargetDates") or [])
+    mb_open_dates = _must_buy_target_open_dates(mb_rules, pending_updates=pending_updates, all_results=results)
     booked_map = state.setdefault("bookedSessions", {})
     already_alerted_keys = {s["key"] for u in pending_updates for s in u["alert_shows"]}
 
@@ -914,6 +986,7 @@ async def monitor_available_show_seats(
     for watch, date, shows, blocked, errored in results:
         if blocked or errored or not shows:
             continue
+        d_str = str(date).strip()
         for s in shows:
             if s["tier"] not in monitor_tiers:
                 continue
@@ -921,20 +994,27 @@ async def monitor_available_show_seats(
                 continue
             if s["key"] in already_alerted_keys:
                 continue
+            if mb_enabled and d_str in mb_open_dates and s.get("profileId") in mb_blocked_profiles:
+                continue
 
-            is_reopened_profile = bool(reopened_profiles and (s.get("profileId") in reopened_profiles))
+            is_must_buy = bool(
+                mb_enabled
+                and (not mb_dates or d_str in mb_dates)
+                and (not mb_profiles or s.get("profileId") in mb_profiles)
+            )
+            is_reopened_profile = bool(reopened_profiles and (s.get("profileId") in reopened_profiles)) or is_must_buy
             prev_book = booked_map.get(s["key"])
             is_active_hold = (
                 isinstance(prev_book, dict)
                 and prev_book.get("ok")
                 and not prev_book.get("expired")
             )
-            prev_stage = str((prev_book or {}).get("stage") or "")
+            prev_stage = str((prev_book or {}).get("reason") or (prev_book or {}).get("stage") or "")
             if is_active_hold:
                 seats_booked = int(prev_book.get("seatsBookedCount") or len(prev_book.get("seats") or []))
-                needs_topup = is_reopened_profile and 0 < seats_booked < target_seat_count
+                needs_topup = (is_reopened_profile or is_must_buy) and 0 < seats_booked < target_seat_count
                 needs_upgrade = upgrade_center and not prev_stage.startswith(
-                    ("main_center", "reopened_main_center", "topup_main_center")
+                    ("main_center", "reopened_main_center", "topup_main_center", "dec17_main_center")
                 )
                 if not needs_topup and not needs_upgrade:
                     continue
@@ -985,7 +1065,7 @@ async def monitor_available_show_seats(
         if not picked:
             continue
         if is_upgrade and not is_topup and not reason.startswith(
-            ("main_center", "reopened_main_center", "topup_main_center")
+            ("main_center", "reopened_main_center", "topup_main_center", "dec17_main_center")
         ):
             continue
 
@@ -1021,7 +1101,7 @@ async def monitor_available_show_seats(
     if released_updates:
         notify_updates(released_updates)
         save_state(state)
-        await auto_book_updates(ctx, released_updates, state)
+        await auto_book_updates(ctx, released_updates, state, all_results=results)
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -1245,7 +1325,7 @@ async def async_main():
                 if pending_updates and not args.dry_run:
                     notify_updates(pending_updates)
                     save_state(state)
-                    await auto_book_updates(ctx, pending_updates, state)
+                    await auto_book_updates(ctx, pending_updates, state, all_results=results)
                     if open_page_on_match:
                         for u in sorted(pending_updates, key=lambda x: (x["best_tier"], x["best_date_rank"], x["best_screen_rank"])):
                             webbrowser.open(u["bms_url"])

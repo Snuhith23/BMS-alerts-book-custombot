@@ -82,6 +82,20 @@
       "excludeCornerCount": 4,
       "allowOutsideRangeNonCorner": true,
       "sendQrOnDiscordAndNtfy": true
+    },
+    "mustBuyDateRules": {
+      "enabled": false,
+      "dates": [],
+      "enabledForProfiles": ["theatre1-top-screen"],
+      "blockOtherProfilesOnTargetDates": [],
+      "excludeCornerCount": 8,
+      "allowSplitPairs": true,
+      "minPairSize": 2,
+      "minSeatsMandatory": 4,
+      "allowCenter3Seats": true,
+      "allowOutsideRangeNonCorner": true,
+      "sendQrOnDiscordAndNtfy": true,
+      "keepOrderWindowOpen": true
     }
   },
   "screenProfiles": {
@@ -90,6 +104,7 @@
       "theatreCode": "CODE1",
       "screenPattern": "\\bSCREEN\\s*1\\b|IMAX|PCX|Dolby",
       "zone": "GOLD",
+      "lowerRows": ["A", "B", "C", "D"],
       "rows": ["I", "H", "J", "G", "K"],
       "seatRange": {
         "min": 15,

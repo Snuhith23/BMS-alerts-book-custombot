@@ -408,6 +408,378 @@ def _best_block_in_rows(
     return candidates[0][1]
 
 
+def _rank_non_lower_rows(
+    by_row: dict[str, dict[int, str]],
+    profile: dict | None,
+) -> tuple[list[str], list[str], list[str], list[str], set[str], str]:
+    """Return (valid_pref_rows, valid_alt_rows, other_valid_rows, all_valid_rows, lower_rows, center_row).
+
+    Excludes profile-defined `lowerRows` (e.g. A-D for PCX 6, P-Z for Allu 1) from
+    alternative/other rows, and orders `other_valid_rows` toward upper rows first.
+    """
+    profile = profile or {}
+    pref_rows = [r.upper() for r in (profile.get("rows") or [])]
+    alt_rows = [r.upper() for r in ((profile.get("alternativeRange") or {}).get("rows") or [])]
+    lower_rows = {r.upper() for r in (profile.get("lowerRows") or ["A", "B", "C", "D"])}
+
+    mc = profile.get("mainCenter") or {}
+    center_row = (mc.get("row") or "").upper()
+    anchor_row = center_row or (pref_rows[0] if pref_rows else "I")
+    anchor_ord = ord(anchor_row[0]) if anchor_row else ord("I")
+
+    # If lowerRows sit at larger letters than center (Allu P-S > M), upper rows have smaller letters.
+    # If lowerRows sit at smaller letters than center (PCX A-D < I), upper rows have larger letters.
+    lower_above_anchor = any(ord(lr[0]) > anchor_ord for lr in lower_rows if lr)
+
+    def _dir_penalty(row: str) -> int:
+        r_ord = ord(row[0])
+        if lower_above_anchor:
+            return 0 if r_ord < anchor_ord else 1
+        return 0 if r_ord > anchor_ord else 1
+
+    valid_pref = [r for r in pref_rows if r not in lower_rows]
+    valid_alt = [r for r in alt_rows if r not in lower_rows]
+    seen_rows = set(pref_rows) | set(alt_rows)
+
+    other_rows = sorted(
+        [r for r in by_row.keys() if r not in seen_rows and r not in lower_rows],
+        key=lambda r: (_dir_penalty(r), abs(ord(r[0]) - anchor_ord), r),
+    )
+    all_valid_rows = list(dict.fromkeys(valid_pref + valid_alt + other_rows))
+    return valid_pref, valid_alt, other_rows, all_valid_rows, lower_rows, center_row
+
+
+def _best_split_pairs_selection(
+    by_row: dict[str, dict[int, str]],
+    ranked_rows: list[str],
+    count: int,
+    target_center: float,
+    center_row: str,
+    aisle_breaks: dict[str, set[tuple[int, int]]] | None = None,
+    row_max_map: dict[str, int] | None = None,
+    exclude_corner: int = 8,
+    min_pair_size: int = 2,
+) -> list[str] | None:
+    """Pick exact `count` seats split across consecutive pairs/blocks (e.g. 4+2, 3+3, 2+2+2)
+    closest to (center_row, target_center) without picking isolated single seats or corners.
+    """
+    if count < min_pair_size * 2 or not ranked_rows:
+        return None
+
+    anchor_row = center_row or ranked_rows[0]
+    anchor_ord = ord(anchor_row[0]) if anchor_row else ord("I")
+    max_chunk = count - min_pair_size
+    chunks: list[dict] = []
+    run_id = 0
+
+    for tier_idx, r in enumerate(ranked_rows):
+        row_map = by_row.get(r)
+        if not row_map:
+            continue
+        r_max = (row_max_map or {}).get(r)
+        allowed = _filter_non_corner_nums(sorted(row_map.keys()), r_max, exclude_corner=exclude_corner)
+        if len(allowed) < min_pair_size:
+            continue
+        aisles = (aisle_breaks or {}).get(r, set())
+        r_ord = ord(r[0])
+        for run in _contiguous_runs(allowed, aisles):
+            if len(run) < min_pair_size:
+                continue
+            run_id += 1
+            for size in range(min(len(run), max_chunk), min_pair_size - 1, -1):
+                best_win = min(
+                    (run[i : i + size] for i in range(len(run) - size + 1)),
+                    key=lambda blk: (abs((sum(blk) / size) - target_center), abs(blk[0] - target_center)),
+                )
+                seat_dists = [abs(n - target_center) for n in best_win]
+                chunks.append({
+                    "run_id": run_id,
+                    "row": r,
+                    "row_ord": r_ord,
+                    "tier_idx": tier_idx,
+                    "size": size,
+                    "labels": [row_map[n] for n in best_win],
+                    "sum_dist": sum(seat_dists),
+                    "sum_row_dist": abs(r_ord - anchor_ord) * size,
+                    "avg_dist": sum(seat_dists) / size,
+                })
+
+    if not chunks:
+        return None
+
+    # Prioritize top-ranked chunks near center across all candidate runs
+    chunks.sort(key=lambda c: (round(c["avg_dist"], 2), c["tier_idx"], -c["size"], c["row_ord"]))
+    pool = chunks[:36]
+    max_groups = max(2, count // min_pair_size)
+
+    best_score: tuple | None = None
+    best_labels: list[str] | None = None
+
+    def _dfs(start_idx: int, rem: int, chosen: list[dict], used_runs: set[int]):
+        nonlocal best_score, best_labels
+        if rem == 0:
+            row_ords = [c["row_ord"] for c in chosen]
+            row_span = max(row_ords) - min(row_ords)
+            span_bucket = 0 if row_span <= 1 else row_span
+            avg_seat_dist = sum(c["sum_dist"] for c in chosen) / count
+            avg_row_dist = sum(c["sum_row_dist"] for c in chosen) / count
+            avg_tier = sum(c["tier_idx"] * c["size"] for c in chosen) / count
+            score = (
+                len(chosen),
+                span_bucket,
+                round(avg_seat_dist, 2),
+                round(avg_row_dist, 2),
+                round(avg_tier, 2),
+                row_span,
+            )
+            if best_score is None or score < best_score:
+                best_score = score
+                ordered = sorted(chosen, key=lambda c: (c["tier_idx"], c["avg_dist"]))
+                best_labels = [lbl for grp in ordered for lbl in grp["labels"]]
+            return
+        if len(chosen) >= max_groups:
+            return
+        for i in range(start_idx, len(pool)):
+            c = pool[i]
+            if c["size"] > rem or c["run_id"] in used_runs:
+                continue
+            used_runs.add(c["run_id"])
+            chosen.append(c)
+            _dfs(i + 1, rem - c["size"], chosen, used_runs)
+            chosen.pop()
+            used_runs.remove(c["run_id"])
+
+    _dfs(0, count, [], set())
+    return best_labels
+
+
+def _is_must_buy_show(strategy: dict | None, date: str, profile_id: str | None) -> bool:
+    """Return True when `date` & `profile_id` match seatSelectionStrategy.mustBuyDateRules."""
+    mb = (strategy or {}).get("mustBuyDateRules") or {}
+    if not mb.get("enabled", False):
+        return False
+    dates = {str(d).strip() for d in (mb.get("dates") or []) if str(d).strip()}
+    profiles = set(mb.get("enabledForProfiles") or [])
+    date_ok = (not dates) or (str(date).strip() in dates)
+    prof_ok = (not profiles) or (profile_id in profiles)
+    return date_ok and prof_ok
+
+
+def pick_must_buy_seats(
+    avail_labels: list[str],
+    profile: dict | None,
+    count: int,
+    strategy: dict | None = None,
+    aisle_breaks: dict[str, set[tuple[int, int]]] | None = None,
+    row_max_map: dict[str, int] | None = None,
+    is_topup: bool = False,
+) -> tuple[list[str], str]:
+    """Select best non-corner, non-lower seats for must-buy target dates (e.g. Dec 17 PCX 6 / Allu 1).
+
+    Order (`is_topup=False`):
+      1. Full `count` (6) consecutive seats: mainCenter -> preferred -> alternativeRange -> all non-lower non-corner rows closest to center.
+      2. Full `count` (6) split pairs (e.g. 4+2, 3+3, 2+2+2) in valid non-lower non-corner rows closest to center.
+      3. Partial fallback: `count-1..minSeatsMandatory` (5..4) in mainCenter/preferred -> 3 consecutive mainCenter seats -> 5..4 in alternativeRange / other non-corner rows -> split pairs for 5..4.
+
+    Follow-up (`is_topup=True`):
+      Search consecutive sizes `count..minPairSize` (6 -> 5 -> 4 -> 3 -> 2) across valid non-lower non-corner rows.
+    """
+    strategy = strategy or {}
+    rules = strategy.get("mustBuyDateRules") or {}
+    exclude_corner = int(rules.get("excludeCornerCount", 8))
+    allow_split_pairs = bool(rules.get("allowSplitPairs", True))
+    min_pair_size = int(rules.get("minPairSize", 2))
+    min_mandatory = int(rules.get("minSeatsMandatory", 4))
+    allow_center_3 = bool(rules.get("allowCenter3Seats", True))
+    allow_outside = bool(rules.get("allowOutsideRangeNonCorner", True))
+
+    by_row = _parse_seats_by_row(avail_labels)
+    if not by_row:
+        return [], "no_available_seats"
+
+    profile = profile or {}
+    seat_range = profile.get("seatRange") or {}
+    pref_min = seat_range.get("min")
+    pref_max = seat_range.get("max")
+    alt_range = (profile.get("alternativeRange") or {}).get("seatRange") or {}
+    alt_min = alt_range.get("min")
+    alt_max = alt_range.get("max")
+
+    mc = profile.get("mainCenter") or {}
+    center_seats = [int(x) for x in (mc.get("seats") or [])]
+    if center_seats:
+        target_center = sum(center_seats) / len(center_seats)
+    elif pref_min is not None and pref_max is not None:
+        target_center = (pref_min + pref_max) / 2.0
+    else:
+        target_center = 15.0
+
+    valid_pref, valid_alt, _, all_valid_rows, _, center_row = _rank_non_lower_rows(by_row, profile)
+    mc_overlap = set(center_seats) if center_seats else None
+    mc_min_ov = min(2, len(center_seats)) if center_seats else 0
+    pref_corner_guard = min(4, exclude_corner)
+
+    if is_topup:
+        for k in range(count, max(min_pair_size, 2) - 1, -1):
+            if center_row:
+                blk = _best_block_in_rows(
+                    by_row, [center_row], k, target_center,
+                    aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                    exclude_corner=pref_corner_guard, num_min=pref_min, num_max=pref_max,
+                    must_overlap=mc_overlap, min_overlap=mc_min_ov,
+                )
+                if blk:
+                    return blk, f"topup_main_center_{k}"
+            if valid_pref:
+                blk = _best_block_in_rows(
+                    by_row, valid_pref, k, target_center,
+                    aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                    exclude_corner=pref_corner_guard, num_min=pref_min, num_max=pref_max,
+                )
+                if blk:
+                    return blk, f"topup_pref_range_{k}"
+            if valid_alt:
+                blk = _best_block_in_rows(
+                    by_row, valid_alt, k, target_center,
+                    aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                    exclude_corner=exclude_corner, num_min=alt_min, num_max=alt_max,
+                )
+                if blk:
+                    return blk, f"topup_alt_range_{k}"
+            if allow_outside and all_valid_rows:
+                blk = _best_block_in_rows(
+                    by_row, all_valid_rows, k, target_center,
+                    aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                    exclude_corner=exclude_corner,
+                    prefer_closer_to_center_across_rows=True,
+                )
+                if blk:
+                    return blk, f"topup_non_corner_{k}"
+        return [], "topup_no_non_corner_pair"
+
+    # Phase 1: Full `count` consecutive across tiers (center -> pref -> alt -> valid upper/outer)
+    if center_row:
+        blk = _best_block_in_rows(
+            by_row, [center_row], count, target_center,
+            aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+            exclude_corner=pref_corner_guard, num_min=pref_min, num_max=pref_max,
+            must_overlap=mc_overlap, min_overlap=mc_min_ov,
+        )
+        if blk:
+            return blk, f"dec17_main_center_{count}"
+    if valid_pref:
+        blk = _best_block_in_rows(
+            by_row, valid_pref, count, target_center,
+            aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+            exclude_corner=pref_corner_guard, num_min=pref_min, num_max=pref_max,
+        )
+        if blk:
+            return blk, f"dec17_pref_range_{count}"
+    if valid_alt:
+        blk = _best_block_in_rows(
+            by_row, valid_alt, count, target_center,
+            aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+            exclude_corner=exclude_corner, num_min=alt_min, num_max=alt_max,
+        )
+        if blk:
+            return blk, f"dec17_alt_range_{count}"
+    if allow_outside and all_valid_rows:
+        blk = _best_block_in_rows(
+            by_row, all_valid_rows, count, target_center,
+            aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+            exclude_corner=exclude_corner,
+            prefer_closer_to_center_across_rows=True,
+        )
+        if blk:
+            return blk, f"dec17_non_corner_{count}"
+
+    # Phase 2: Full `count` split pairs (e.g. 4+2, 3+3, 2+2+2) in valid non-lower non-corner rows
+    if allow_split_pairs and count >= min_pair_size * 2:
+        pair_rows = all_valid_rows if allow_outside else list(dict.fromkeys(valid_pref + valid_alt))
+        split_blk = _best_split_pairs_selection(
+            by_row,
+            pair_rows,
+            count,
+            target_center,
+            center_row,
+            aisle_breaks=aisle_breaks,
+            row_max_map=row_max_map,
+            exclude_corner=exclude_corner,
+            min_pair_size=min_pair_size,
+        )
+        if split_blk:
+            return split_blk, f"dec17_split_pairs_{count}"
+
+    # Phase 3: Partial fallback (5..4 pref/center -> 3 mainCenter -> 5..4 alt/outer -> 5..4 split)
+    for k in range(count - 1, max(min_mandatory, 1) - 1, -1):
+        if center_row:
+            blk = _best_block_in_rows(
+                by_row, [center_row], k, target_center,
+                aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                exclude_corner=pref_corner_guard, num_min=pref_min, num_max=pref_max,
+                must_overlap=mc_overlap, min_overlap=mc_min_ov,
+            )
+            if blk:
+                return blk, f"dec17_main_center_{k}"
+        if valid_pref:
+            blk = _best_block_in_rows(
+                by_row, valid_pref, k, target_center,
+                aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                exclude_corner=pref_corner_guard, num_min=pref_min, num_max=pref_max,
+            )
+            if blk:
+                return blk, f"dec17_pref_range_{k}"
+
+    if allow_center_3 and count >= 3 and center_row and center_seats:
+        center3_ov = min(3, len(center_seats))
+        blk = _best_block_in_rows(
+            by_row, [center_row], 3, target_center,
+            aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+            exclude_corner=pref_corner_guard,
+            must_overlap=mc_overlap, min_overlap=center3_ov,
+        )
+        if blk:
+            return blk, "dec17_main_center_3"
+
+    for k in range(count - 1, max(min_mandatory, 1) - 1, -1):
+        if valid_alt:
+            blk = _best_block_in_rows(
+                by_row, valid_alt, k, target_center,
+                aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                exclude_corner=exclude_corner, num_min=alt_min, num_max=alt_max,
+            )
+            if blk:
+                return blk, f"dec17_alt_range_{k}"
+        if allow_outside and all_valid_rows:
+            blk = _best_block_in_rows(
+                by_row, all_valid_rows, k, target_center,
+                aisle_breaks=aisle_breaks, row_max_map=row_max_map,
+                exclude_corner=exclude_corner,
+                prefer_closer_to_center_across_rows=True,
+            )
+            if blk:
+                return blk, f"dec17_non_corner_{k}"
+
+    if allow_split_pairs:
+        pair_rows = all_valid_rows if allow_outside else list(dict.fromkeys(valid_pref + valid_alt))
+        for k in range(count - 1, max(min_mandatory, min_pair_size * 2) - 1, -1):
+            split_blk = _best_split_pairs_selection(
+                by_row,
+                pair_rows,
+                k,
+                target_center,
+                center_row,
+                aisle_breaks=aisle_breaks,
+                row_max_map=row_max_map,
+                exclude_corner=exclude_corner,
+                min_pair_size=min_pair_size,
+            )
+            if split_blk:
+                return split_blk, f"dec17_split_pairs_{k}"
+
+    return [], "dec17_min_seats_unavailable"
+
+
 def pick_reopened_seats(
     avail_labels: list[str],
     profile: dict | None,
@@ -463,16 +835,9 @@ def pick_reopened_seats(
     else:
         target_center = 15.0
 
-    # Other rows (excluding very front A/B/C unless listed in profile) sorted near preferred rows
-    seen_rows = set(pref_rows) | set(alt_rows)
-    avoid_front = {"A", "B", "C"} - seen_rows
-    anchor_row = center_row or (pref_rows[0] if pref_rows else "I")
-    anchor_ord = ord(anchor_row[0]) if anchor_row else ord("I")
-    other_rows = sorted(
-        [r for r in by_row.keys() if r not in seen_rows and r not in avoid_front],
-        key=lambda r: (abs(ord(r[0]) - anchor_ord), 0 if r[0] >= anchor_row[0] else 1, r),
-    )
-    all_non_front_rows = list(dict.fromkeys(pref_rows + alt_rows + other_rows))
+    valid_pref, valid_alt, _, all_non_front_rows, _, center_row = _rank_non_lower_rows(by_row, profile)
+    pref_rows = valid_pref
+    alt_rows = valid_alt
 
     mc_overlap = set(center_seats) if center_seats else None
     mc_min_ov = min(2, len(center_seats)) if center_seats else 0
@@ -1668,8 +2033,19 @@ async def inspect_show_seats(
             return {"ok": True, "picked": [], "reason": "no_available_seats", "availCount": 0}
 
         reopened_profiles = set((strategy.get("reopenedRules") or {}).get("enabledForProfiles") or [])
+        use_must_buy = _is_must_buy_show(strategy, date, matched_pid)
         use_reopened = bool(reopened_mode and (not reopened_profiles or (matched_pid in reopened_profiles)))
-        if use_reopened:
+        if use_must_buy:
+            picked, reason = pick_must_buy_seats(
+                avail_labels,
+                profile,
+                count,
+                strategy,
+                aisle_breaks=aisle_breaks,
+                row_max_map=row_max_map,
+                is_topup=is_topup,
+            )
+        elif use_reopened:
             picked, reason = pick_reopened_seats(
                 avail_labels,
                 profile,
@@ -1853,10 +2229,21 @@ async def book_show(
         avail_labels = list(canvas_coords.keys()) if canvas_coords else await extract_available_seat_labels(page, zone)
 
         reopened_profiles = set((strategy.get("reopenedRules") or {}).get("enabledForProfiles") or [])
+        use_must_buy = _is_must_buy_show(strategy, date, matched_pid)
         use_reopened = bool(reopened_mode and (not reopened_profiles or (matched_pid in reopened_profiles)))
 
         if explicit_seat_ids:
             picked, reason = explicit_seat_ids, "explicit_cli"
+        elif use_must_buy:
+            picked, reason = pick_must_buy_seats(
+                avail_labels,
+                profile,
+                count,
+                strategy,
+                aisle_breaks=aisle_breaks,
+                row_max_map=row_max_map,
+                is_topup=is_topup,
+            )
         elif use_reopened:
             picked, reason = pick_reopened_seats(
                 avail_labels,
@@ -1902,32 +2289,49 @@ async def book_show(
                     row_max_map = new_row_max
 
         if canvas_coords:
-            # Click seat closest to mainCenter first so BMS auto-select anchors on center seats
+            # Group picked seats into left-to-right contiguous runs ordered closest to mainCenter.
+            # After each click, re-read available canvas seats so any BMS auto-selected run seats
+            # are skipped instead of being clicked again (which would toggle them off).
             center_seats_cfg = [int(x) for x in (((profile or {}).get("mainCenter") or {}).get("seats") or [])]
             target_c = (sum(center_seats_cfg) / len(center_seats_cfg)) if center_seats_cfg else 15.0
-            click_order = sorted(
-                picked,
-                key=lambda lbl: abs((parse_seat_label(lbl) or ("", 0))[1] - target_c),
-            )
+            parsed_items: list[tuple[str, int, str]] = []
+            for lbl in picked:
+                parsed = parse_seat_label(lbl)
+                if parsed:
+                    parsed_items.append((parsed[0].upper(), parsed[1], f"{parsed[0]}{parsed[1]}"))
+                else:
+                    parsed_items.append(("", 0, lbl))
+            parsed_items.sort(key=lambda it: (it[0], it[1]))
+            sub_runs: list[list[tuple[str, int, str]]] = []
+            for item in parsed_items:
+                if sub_runs and sub_runs[-1][-1][0] == item[0] and item[1] == sub_runs[-1][-1][1] + 1:
+                    sub_runs[-1].append(item)
+                else:
+                    sub_runs.append([item])
+            sub_runs.sort(key=lambda grp: sum(abs(x[1] - target_c) for x in grp) / len(grp))
+            click_order = [item[2] for grp in sub_runs for item in grp]
+
+            live_coords = canvas_coords
             clicked = []
-            for label in click_order:
-                parsed = parse_seat_label(label)
-                compact = f"{parsed[0]}{parsed[1]}" if parsed else label
-                if compact not in canvas_coords:
+            for compact in click_order:
+                if compact not in live_coords:
                     continue
-                px, py = canvas_coords[compact]
+                px, py = live_coords[compact]
                 await page.mouse.click(px, py)
                 clicked.append(compact)
                 log.info(f"  Clicked canvas seat {compact} at ({px:.1f}, {py:.1f})")
                 await page.wait_for_timeout(600)
                 pay_btn = page.locator("button:has-text('Pay')").first
                 if await pay_btn.count() > 0 and await pay_btn.is_visible() and await pay_btn.is_enabled():
-                    # BMS auto-selected the consecutive block when clicking the first seat
+                    # All required seats selected; report full picked block cleanly
                     clicked = [
                         f"{parse_seat_label(x)[0]}{parse_seat_label(x)[1]}" if parse_seat_label(x) else x
                         for x in picked
                     ]
                     break
+                updated_coords, _, _ = await extract_canvas_seats(page)
+                if updated_coords:
+                    live_coords = updated_coords
         else:
             clicked = await click_seats_by_labels(page, picked, log)
 
@@ -1953,7 +2357,12 @@ async def book_show(
 
             browser_cfg = cfg.get("browser") or {}
             send_qr_reopened = bool((strategy.get("reopenedRules") or {}).get("sendQrOnDiscordAndNtfy", True))
-            force_qr = capture_qr if capture_qr is not None else (use_reopened and send_qr_reopened)
+            send_qr_must_buy = bool((strategy.get("mustBuyDateRules") or {}).get("sendQrOnDiscordAndNtfy", True))
+            force_qr = (
+                capture_qr
+                if capture_qr is not None
+                else ((use_must_buy and send_qr_must_buy) or (use_reopened and send_qr_reopened))
+            )
             capture_qr_active = bool(browser_cfg.get("captureAndSendQr", False)) or bool(force_qr)
             qr_path = None
             if capture_qr_active:
@@ -1990,7 +2399,12 @@ async def book_show(
                     regen_at = int(browser_cfg.get("qrRegenerateAtSecondsLeft", 10))
                     regen_only_center = bool(browser_cfg.get("regenerateQrOnlyForMainCenter", True))
                     max_regens = int(browser_cfg.get("maxQrRegenerations", 3))
-                    is_main_center = reason.startswith(("main_center", "reopened_main_center", "topup_main_center"))
+                    is_main_center = reason.startswith((
+                        "main_center",
+                        "reopened_main_center",
+                        "topup_main_center",
+                        "dec17_main_center",
+                    ))
                     regen_enabled = capture_qr_active and (is_main_center or not regen_only_center)
 
                     log.info(
@@ -2066,15 +2480,23 @@ async def book_show(
                             seat_count=seat_count,
                             explicit_seat_ids=explicit_seat_ids,
                             zone_override=zone_override,
+                            reopened_mode=reopened_mode,
+                            is_topup=is_topup,
+                            capture_qr=capture_qr,
                             dry_run=dry_run,
                             visible=visible,
                             no_notify=no_notify,
-                            list_only=list_only,
                             timeout_sec=timeout_sec,
+                            slot_index=slot_index,
                             ctx=None,
                             log=log,
                         )
-            return {"ok": True, "stage": "order_summary", "orderUrl": order_url, "seats": clicked}
+                    keep_must_buy_open = bool((strategy.get("mustBuyDateRules") or {}).get("keepOrderWindowOpen", True))
+                    if (keep_until_closed or (use_must_buy and keep_must_buy_open)) and not page.is_closed():
+                        log.info("[BOOK] Leaving Order Summary Chrome window open until you close it...")
+                        while not page.is_closed():
+                            await asyncio.sleep(2)
+            return {"ok": True, "stage": "order_summary", "reason": reason, "orderUrl": order_url, "seats": clicked}
 
         log.error(f"[BOOK] Order summary not reached. Current URL: {page.url}")
         return {"ok": False, "stage": "order_summary_timeout", "orderUrl": None}
