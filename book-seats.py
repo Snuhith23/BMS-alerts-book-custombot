@@ -761,40 +761,95 @@ async def click_show_session(
     show_time: str | None,
     movie_name: str = "",
     log: logging.Logger | None = None,
+    attr: str = "",
+    dimension: str = "",
+    screen: str = "",
 ) -> bool:
     log = log or logging.getLogger("book-seats")
 
-    # Strategy 1: BMS React showtime pill: <div role="button" aria-label="Book 01:15 PM">
+    # Strategy 1: BMS React showtime pill: <div role="button" aria-label="Book 08:00 AM">
     if show_time:
         clicked_label = await page.evaluate(
-            """({timeStr, movieStr}) => {
+            """({timeStr, movieStr, attrStr, dimStr, screenStr}) => {
+                const tUpper = timeStr.trim().toUpperCase();
                 const btns = Array.from(document.querySelectorAll('[role="button"][aria-label]'))
-                    .filter(b => (b.getAttribute('aria-label') || '').toUpperCase().includes(timeStr.toUpperCase()));
-                if (movieStr) {
-                    const mNorm = movieStr.split('(')[0].trim().toLowerCase();
-                    for (const b of btns) {
-                        let p = b;
-                        for (let i = 0; i < 8 && p; i++) {
-                            const txt = (p.innerText || '').toLowerCase();
-                            if (txt.includes(mNorm)) {
-                                b.click();
-                                return b.getAttribute('aria-label') + ' (matched movie)';
-                            }
-                            p = p.parentElement;
+                    .filter(b => (b.getAttribute('aria-label') || '').toUpperCase().includes(tUpper));
+                if (!btns.length) return null;
+
+                const mNorm = movieStr ? movieStr.split('(')[0].trim().toLowerCase() : '';
+                const attrNorm = (attrStr || '').trim().toLowerCase();
+                const dimNorm = (dimStr || '').trim().toLowerCase();
+                const screenNorm = (screenStr || '').trim().toLowerCase();
+
+                let bestBtn = null;
+                let bestScore = -9999;
+                let bestInfo = '';
+
+                for (const b of btns) {
+                    const btnText = (b.innerText || '').trim().toLowerCase();
+                    let rowText = '';
+                    let p = b;
+                    let foundMovie = !mNorm;
+                    for (let i = 0; i < 8 && p; i++) {
+                        const txt = (p.innerText || '');
+                        if (mNorm && txt.toLowerCase().includes(mNorm)) {
+                            rowText = txt.toLowerCase();
+                            foundMovie = true;
+                            break;
                         }
+                        p = p.parentElement;
+                    }
+                    if (!foundMovie) continue;
+
+                    let score = 10;
+                    if (attrNorm) {
+                        if (btnText.includes(attrNorm)) {
+                            score += 200;
+                        } else {
+                            // Check distinguishing keyword (e.g. pcx, dolby, barco)
+                            const kw = attrNorm.split(/[\\/,]+/).pop().trim();
+                            if (kw && btnText.includes(kw)) score += 120;
+                            else score -= 200;
+                        }
+                    } else {
+                        // No attribute expected: prefer plain time pill (avoid Screen 1/6 when targeting Screen 5)
+                        if (btnText === tUpper.toLowerCase()) score += 50;
+                        else score -= 30;
+                    }
+
+                    if (dimNorm && rowText.includes(dimNorm)) score += 80;
+                    if (screenNorm && (btnText.includes(screenNorm) || rowText.includes(screenNorm))) score += 40;
+
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestBtn = b;
+                        bestInfo = `${b.getAttribute('aria-label')} [${(b.innerText || '').replace(/\\s+/g, ' ').trim()}] (score=${score})`;
                     }
                 }
-                if (btns.length) {
-                    btns[0].click();
-                    return btns[0].getAttribute('aria-label') + ' (first match)';
+
+                if (bestBtn && bestScore > 0) {
+                    bestBtn.click();
+                    return bestInfo;
                 }
                 return null;
             }""",
-            {"timeStr": show_time.strip(), "movieStr": movie_name or ""},
+            {
+                "timeStr": show_time.strip(),
+                "movieStr": movie_name or "",
+                "attrStr": attr or "",
+                "dimStr": dimension or "",
+                "screenStr": screen or "",
+            },
         )
         if clicked_label:
             log.info(f"  Clicked showtime pill: {clicked_label}")
             return True
+        if attr or dimension:
+            log.warning(
+                f"  No showtime pill matched exact screen/format "
+                f"(time={show_time!r}, attr={attr!r}, dim={dimension!r}). Aborting click to avoid wrong screen."
+            )
+            return False
 
     # Strategy 2: Legacy anchor / data-session-id
     if session_id:
@@ -1257,10 +1312,15 @@ async def inspect_show_seats(
         except PWTimeout:
             await page.wait_for_timeout(1_500)
 
-        if not await click_show_session(page, session_id, show_time, movie_name, log):
+        if not await click_show_session(
+            page, session_id, show_time, movie_name, log, attr=attr, dimension=dimension, screen=screen
+        ):
             return {"ok": False, "picked": [], "reason": "click_session", "availCount": 0}
 
         await page.wait_for_timeout(3000)
+        if session_id and "seat-layout/" in page.url and f"/{session_id}/" not in page.url:
+            log.warning(f"[SEAT-MON] Session mismatch on URL {page.url} (expected {session_id}); aborting.")
+            return {"ok": False, "picked": [], "reason": "session_mismatch", "availCount": 0}
         await handle_seat_count_modal(page, count, log)
 
         try:
@@ -1378,9 +1438,10 @@ async def book_show(
 
         await page.goto(theatre_url, timeout=timeout_ms, wait_until="domcontentloaded")
         try:
-            await page.wait_for_selector("[role='button'][aria-label*='Book'], a[href*='buytickets']", timeout=2_500)
+            await page.wait_for_selector("[role='button'][aria-label*='Book']", timeout=5_000)
+            await page.wait_for_timeout(500)
         except PWTimeout:
-            await page.wait_for_timeout(1_000)
+            await page.wait_for_timeout(1_500)
 
         title = await page.title()
         html = await page.content()
@@ -1416,11 +1477,16 @@ async def book_show(
                     cfg.get("screenProfiles") or {},
                 )
 
-        if not await click_show_session(page, session_id, show_time, movie_name, log):
+        if not await click_show_session(
+            page, session_id, show_time, movie_name, log, attr=attr, dimension=dimension, screen=screen
+        ):
             log.error("[BOOK] Could not click Book Tickets / session link.")
             return {"ok": False, "stage": "click_session", "orderUrl": None}
 
         await page.wait_for_timeout(3000)
+        if session_id and "seat-layout/" in page.url and f"/{session_id}/" not in page.url:
+            log.error(f"[BOOK] Wrong screen/session opened! URL={page.url}, expected session={session_id}. Aborting.")
+            return {"ok": False, "stage": "session_mismatch", "orderUrl": None}
         await handle_seat_count_modal(page, count, log)
 
         try:
